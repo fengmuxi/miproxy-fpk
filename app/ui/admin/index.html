@@ -425,6 +425,35 @@
     </div>
   </div>
 
+  <!-- 外网连通性：单节点 × 多站点，逐站点独立测延迟 -->
+  <div class="card">
+    <h2>外网连通性测试 <span class="muted" id="connTag"></span></h2>
+    <div class="hint">选一个节点，测试它对常用境外站点的实际连通性与延迟。每个站点走独立请求（由内核经该节点真实发起），延迟数值按站点分别展示——不要拿不同站点的数字直接比较（各站点 CDN / 线路不同）。</div>
+    <div class="node-toolbar">
+      <select id="connNode" style="max-width:240px"><option value="">加载中…</option></select>
+      <button class="btn primary" id="connTestBtn" type="button">开始测试</button>
+      <span class="muted" id="connHint">请选择节点</span>
+    </div>
+    <div class="chips" id="connSites">
+      <label class="muted" style="margin-right:10px"><input type="checkbox" data-site="github" checked> GitHub</label>
+      <label class="muted" style="margin-right:10px"><input type="checkbox" data-site="google" checked> Google</label>
+      <label class="muted" style="margin-right:10px"><input type="checkbox" data-site="youtube" checked> YouTube</label>
+      <label class="muted" style="margin-right:10px"><input type="checkbox" data-site="telegram" checked> Telegram</label>
+      <label class="muted" style="margin-right:10px"><input type="checkbox" data-site="cloudflare" checked> Cloudflare</label>
+    </div>
+    <div class="node-toolbar" style="margin-top:8px">
+      <input type="text" id="connCustomUrl" placeholder="自定义测试地址（可选，如 https://example.com/robots.txt）" style="flex:1">
+      <label class="muted">超时 <input type="number" id="connTimeout" value="5000" min="500" max="15000" step="500" style="width:80px"> ms</label>
+    </div>
+    <div class="node-table-wrap" id="connResultWrap" style="display:none;margin-top:12px">
+      <table class="node-table">
+        <thead><tr><th>站点</th><th style="width:110px">延迟</th><th style="width:100px">状态</th><th>测试地址</th></tr></thead>
+        <tbody id="connRows"></tbody>
+      </table>
+    </div>
+    <pre class="k-log" id="connLog" style="display:none"></pre>
+  </div>
+
   </section>
 
   <!-- ==================== 内核 ==================== -->
@@ -1748,6 +1777,7 @@
           + "详情见「订阅」页保存时的错误提示与日志。";
       }
       renderNodes();
+      fillConnNodes();   // 外网连通性测试的节点下拉框与节点列表同源
     }).catch(function (e) {
       if (e.message.indexOf("未授权") < 0) toast("读取节点失败：" + e.message, "err");
     });
@@ -1778,6 +1808,108 @@
       nodeState.testing = false;
       if (btn) { btn.disabled = false; btn.textContent = oldLabel; }
     });
+  }
+
+  // ---------------------------------------------------------------- 外网连通性（单节点 × 多站点）
+  // 探测端点原则：小响应、无需登录、全球可达。不同站点的延迟口径不同，
+  // 只在同一站点内比较，不跨站点混排 —— 结果按站点逐行展示。
+  var CONN_SITES = {
+    github:    { name: "GitHub",    url: "https://github.com/robots.txt" },
+    google:    { name: "Google",    url: "https://www.google.com/generate_204" },
+    youtube:   { name: "YouTube",   url: "https://www.youtube.com/generate_204" },
+    telegram:  { name: "Telegram",  url: "https://telegram.org/favicon.ico" },
+    cloudflare:{ name: "Cloudflare",url: "https://www.cloudflare.com/cdn-cgi/trace" }
+  };
+  var connState = { testing: false };
+
+  function fillConnNodes() {
+    var sel = $("connNode");
+    if (!sel) return;
+    var old = sel.value;
+    var items = nodeState.items || [];
+    var html = '<option value="">— 选择节点 —</option>';
+    for (var i = 0; i < items.length; i++) {
+      var nm = items[i].name;
+      html += '<option value="' + esc(nm) + '">' + esc(nm) + '</option>';
+    }
+    sel.innerHTML = html;
+    if (old && Array.prototype.some.call(sel.options, function (o) { return o.value === old; })) sel.value = old;
+    if (!sel.value && items.length && items[0].type === "selector") {
+      // 默认不选集合组，鼓励选具体节点；但只有一个节点时直接选中它
+      if (items.length === 1) sel.value = items[0].name;
+    }
+  }
+
+  function renderConnRows(rows) {
+    var tb = $("connRows");
+    tb.innerHTML = rows.map(function (r) {
+      var cls = delayClass(r.delay);
+      var text = r.delay ? r.delay + " ms" : (r.error ? esc(r.error) : "超时");
+      return '<tr><td>' + esc(r.site) + '</td>'
+        + '<td class="' + cls + '">' + (r.delay ? text : "—") + '</td>'
+        + '<td class="' + cls + '">' + (r.delay ? "连通" : "失败") + '</td>'
+        + '<td class="muted" style="font-size:11px">' + esc(r.url) + '</td></tr>';
+    }).join("");
+    $("connResultWrap").style.display = "";
+  }
+
+  function testConnectivity() {
+    if (connState.testing) { toast("连通性测试进行中，请稍候…", "err"); return; }
+    var name = ($("connNode").value || "").trim();
+    if (!name) { toast("请先选择一个节点", "err"); return; }
+    if (!nodeState.kernelRunning) { toast("内核未运行，无法测试——请先在「概览」页启动内核", "err"); return; }
+
+    var sites = [];
+    Array.prototype.forEach.call(document.querySelectorAll("#connSites input[data-site]"), function (cb) {
+      if (cb.checked && CONN_SITES[cb.getAttribute("data-site")]) {
+        sites.push(CONN_SITES[cb.getAttribute("data-site")]);
+      }
+    });
+    var custom = ($("connCustomUrl").value || "").trim();
+    if (custom) {
+      if (!/^https?:\/\//i.test(custom) || custom.length > 200) {
+        toast("自定义地址需以 http:// 或 https:// 开头且不超过 200 字符", "err"); return;
+      }
+      sites.push({ name: "自定义", url: custom });
+    }
+    if (!sites.length) { toast("请至少选择一个测试站点", "err"); return; }
+
+    var timeout = parseInt($("connTimeout").value, 10);
+    if (isNaN(timeout) || timeout < 500 || timeout > 15000) timeout = 5000;
+
+    connState.testing = true;
+    var btn = $("connTestBtn");
+    btn.disabled = true; btn.textContent = "测试中…";
+    $("connHint").textContent = "正在经节点「" + name + "」逐个测试 " + sites.length + " 个站点…";
+    $("connLog").style.display = "none";
+    $("connLog").textContent = "";
+
+    // 逐站点串行：同一节点上并发多个 delay 请求会互相拖慢，结果失真
+    var rows = [];
+    function next(i) {
+      if (i >= sites.length) {
+        renderConnRows(rows);
+        var ok = rows.filter(function (r) { return r.delay > 0; }).length;
+        $("connHint").textContent = "测试完成：" + ok + "/" + rows.length + " 个站点连通 · " + new Date().toLocaleTimeString();
+        toast("连通性测试完成：" + ok + "/" + rows.length + " 个站点连通", ok ? "ok" : "err");
+        connState.testing = false;
+        btn.disabled = false; btn.textContent = "开始测试";
+        return;
+      }
+      var site = sites[i];
+      api("/api/nodes/delay", {
+        method: "POST",
+        body: JSON.stringify({ names: [name], url: site.url, timeout: timeout })
+      }).then(function (r) {
+        var hit = (r && r.results && r.results[name]) || {};
+        rows.push({ site: site.name, url: site.url, delay: hit.delay || 0, error: hit.error || "" });
+        renderConnRows(rows.slice());
+      }).catch(function (e) {
+        rows.push({ site: site.name, url: site.url, delay: 0, error: e.message || "请求失败" });
+        renderConnRows(rows.slice());
+      }).finally(function () { next(i + 1); });
+    }
+    next(0);
   }
 
   // ---------------------------------------------------------------- 顶部菜单路由
@@ -1925,6 +2057,10 @@
     $("nodeTestAllBtn").onclick = function () {
       var names = (nodeState.items || []).map(function (n) { return n.name; });
       testNodes(names, this, "测速中…");
+    };
+    $("connTestBtn").onclick = testConnectivity;
+    $("connNode").onchange = function () {
+      $("connHint").textContent = this.value ? "已选择节点：" + this.value : "请选择节点";
     };
     $("nodeRows").addEventListener("click", function (ev) {
       var el = ev.target;
