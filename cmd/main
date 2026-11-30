@@ -251,26 +251,53 @@ stop_refresh_daemon() {
 #     变成两件互相打架的事。
 # 所以这里提供 restart_kernel：只换内核进程，管理服务与守护进程原地不动。
 
-# 停内核（不含守护进程/管理服务）
+# 找出本应用的全部 mihomo 内核进程（按内核二进制全路径匹配，点号转义为字面量）。
+# 为什么必须按路径找而不是只信 PID 文件：PID 文件只记录「最后一次 main 启动」
+# 的 pid，而 fnOS 看门狗可能自行拉起过内核、上次异常退出也可能留下残留文件 ——
+# 真正的内核进程与 PID 文件失同步后就成了「孤儿」，只杀 pid 文件目标会漏掉它。
+# 红线（agent.md §9.19）：绝不能用裸 `pkill mihomo`，同机可能有其它代理应用也在
+# 跑 mihomo 内核；用本应用数据目录下的完整路径匹配才只打到自己的进程。
+kernel_pids() {
+    local pat="${MIHOMO_BIN//./\\.}"
+    pgrep -f "${pat}" 2>/dev/null || true
+}
+
+# 停内核（不含守护进程/管理服务）。
+#
+# 关键设计：按「PID 文件目标 ∪ 按二进制路径找到的全部内核」并集去杀。
+# TUN 模式下旧内核若未被真正杀掉，它会一直占用 :53（DNS 劫持）与 cache.db
+# 锁，新内核起来也是「残废」，流量实际仍走旧内核（旧订阅）—— 这就是
+# 「切换订阅不生效」的成因。
 stop_kernel_only() {
-    local pid=""
+    local pid="" pids="" i count
     if [ -r "${PID_FILE}" ]; then
         pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
     fi
-    if [ -z "${pid}" ] || ! check_process "${pid}"; then
+    # 并集 + 去重：pid 文件可能为空/指向已死进程，但按路径仍能找到孤儿内核
+    pids="$(printf '%s\n' "${pid}" "$(kernel_pids)" | grep -v '^[[:space:]]*$' | sort -u)"
+    if [ -z "${pids}" ]; then
         rm -f "${PID_FILE}"
         return 0
     fi
-    log_msg "停止内核 (PID: ${pid})..."
-    kill -TERM "${pid}" >> "${LOG_FILE}" 2>&1 || true
-    local count=0
-    while check_process "${pid}" && [ $count -lt 10 ]; do
+    log_msg "停止内核 PIDs: $(echo "${pids}" | tr '\n' ' ')"
+    for i in ${pids}; do
+        kill -TERM "${i}" >> "${LOG_FILE}" 2>&1 || true
+    done
+    # 等「所有」内核进程（含孤儿）退出，最多 10 秒
+    count=0
+    while [ -n "$(kernel_pids)" ] && [ $count -lt 10 ]; do
         sleep 1
         count=$((count + 1))
     done
-    if check_process "${pid}"; then
-        kill -KILL "${pid}" 2>/dev/null || true
+    if [ -n "$(kernel_pids)" ]; then
+        log_msg "TERM 未生效，对残留内核发送 KILL..."
+        for i in $(kernel_pids); do
+            kill -KILL "${i}" 2>/dev/null || true
+        done
         sleep 1
+    fi
+    if [ -n "$(kernel_pids)" ]; then
+        log_msg "警告: 内核进程仍残留: $(kernel_pids | tr '\n' ' ')（TUN 端口/cache 锁可能未释放，新内核将无法正常接管流量）"
     fi
     rm -f "${PID_FILE}"
     return 0
@@ -278,6 +305,17 @@ stop_kernel_only() {
 
 # 启内核（不含守护进程/管理服务）
 start_kernel_only() {
+    local leftover pid
+    # 启动前确认没有任何本应用内核残留：TUN 下旧内核占着 :53（DNS 劫持）与
+    # cache.db 锁，新内核会起来但「TUN 起不来、流量仍走旧内核（旧订阅）」，
+    # 表现为「切换订阅不生效」。宁可让 config_callback 报「重启失败」，也不能
+    # 假成功——所以有残留就拒绝启动，而不是带病运行。
+    leftover="$(kernel_pids)"
+    if [ -n "${leftover}" ]; then
+        log_msg "错误: 检测到残留内核进程 $(echo "${leftover}" | tr '\n' ' ')，端口/cache 锁未释放，拒绝启动新内核（请先在 fnOS 应用中心停止 MiProxy 后重试，或检查 :53 占用）"
+        rm -f "${PID_FILE}"
+        return 1
+    fi
     if is_running; then
         log_msg "内核已在运行"
         return 0
@@ -296,11 +334,19 @@ start_kernel_only() {
     # 否则「切换订阅 → 重启内核」后调用方进程结束，内核会一起死掉，fnOS 巡检到就判
     # 应用停止，用户看到的就是「切换订阅后应用直接停止、需要手动启动」。
     nohup "${MIHOMO_BIN}" -d "${MIHOMO_DIR}" -f "${MIHOMO_CONFIG}" >> "${LOG_FILE}" 2>&1 &
-    local pid=$!
+    pid=$!
     printf "%s" "${pid}" > ${PID_FILE}
     sleep 2
     if check_process "${pid}"; then
-        log_msg "内核启动完成 (PID: ${pid})"
+        # 二次校验：启动后内核进程应当「唯一」（pid 文件 + 按路径都只算 1 个），
+        # 若不止 1 个说明 stop 阶段没清干净，TUN 端口可能仍被别的实例占着。
+        local alive
+        alive="$(kernel_pids | grep -c . || true)"
+        if [ "${alive:-1}" -gt 1 ]; then
+            log_msg "警告: 启动后发现 ${alive} 个内核实例（应有 1 个），TUN/DNS 可能仍被旧实例占用——「切换订阅」可能不生效，请检查日志中 ':53 already in use' / 'cache file timeout'"
+        else
+            log_msg "内核启动完成 (PID: ${pid})"
+        fi
         return 0
     fi
     log_msg "错误: 内核启动后立即退出，请检查 ${LOG_FILE}"
@@ -628,6 +674,16 @@ stop_gateway() {
 start_process() {
     if is_running; then
         log_msg "miproxy 已在运行"
+        # 自愈：内核实际在跑（端口在监听）但 PID 文件丢失/失同步时，
+        # 按二进制路径把真实内核 pid 写回，避免下次停止又变成杀不到的孤儿。
+        if ! check_process "$(head -n 1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]')"; then
+            local real_pid
+            real_pid="$(kernel_pids | head -n 1)"
+            if [ -n "${real_pid}" ]; then
+                printf "%s" "${real_pid}" > "${PID_FILE}" 2>/dev/null
+                log_msg "已修复 PID 文件失同步（内核实际 PID: ${real_pid}）"
+            fi
+        fi
         return 0
     fi
 
@@ -673,33 +729,8 @@ stop_process() {
     stop_admin
     stop_gateway
 
-    local pid=""
-    if [ -r "${PID_FILE}" ]; then
-        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
-    fi
-
-    if [ -z "${pid}" ] || ! check_process "${pid}"; then
-        log_msg "进程未运行"
-        rm -f "${PID_FILE}"
-        return 0
-    fi
-
-    log_msg "发送 TERM 信号到 PID:${pid}..."
-    kill -TERM ${pid} >> ${LOG_FILE} 2>&1 || true
-
-    local count=0
-    while check_process "${pid}" && [ $count -lt 10 ]; do
-        sleep 1
-        count=$((count + 1))
-        log_msg "等待进程退出... (${count}s/10s)"
-    done
-
-    if check_process "${pid}"; then
-        log_msg "TERM 信号未生效，发送 KILL 信号到 PID:${pid}..."
-        kill -KILL "${pid}" 2>/dev/null || true
-        sleep 1
-    fi
-    rm -f "${PID_FILE}"
+    # 内核用并集杀（PID 文件 ∪ 按二进制路径找到的孤儿），避免残留占住 :53/cache.db
+    stop_kernel_only
     log_msg "进程已停止"
     return 0
 }
