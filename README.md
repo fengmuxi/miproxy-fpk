@@ -556,7 +556,7 @@ ls *.fpk                        # 产物，直接丢进 fnOS 应用中心安装
 
 | 工作流 | 触发 | 作用 |
 |--------|------|------|
-| `.github/workflows/build-release.yml` | 推 `v*` tag / 手动 | 打双架构 `.fpk` + 建**草稿** Release |
+| `.github/workflows/build-release.yml` | 推 `v*` tag / 手动 | 打双架构 `.fpk` + **自动发布** Release |
 | `.github/workflows/sync-binaries.yml` | 每天定时 / 手动 | 同步 mihomo 内核、GEO 数据库、两个面板并自动提交 |
 
 ### 1. 日常提交（不会触发构建）
@@ -603,7 +603,7 @@ git push origin v2.8.1
 GitHub 仓库页 → **Actions** → 左侧 **Build FPK** → **Run workflow**：
 
 - `version`：留空则用 `manifest` 里的版本；
-- `create_release`：是否建 Release。⚠️ 该选项在当前工作流里**尚未真正生效**——`release` 作业总会执行（建的是草稿，删掉即可）。
+- `create_release`：是否建 Release。⚠️ 该选项在当前工作流里**尚未真正生效**——`release` 作业总会执行并自动发布（只想拿安装包时手动删掉 Release 即可）。
 
 适合"只想拿个安装包验证一下"的场景。
 
@@ -611,7 +611,7 @@ GitHub 仓库页 → **Actions** → 左侧 **Build FPK** → **Run workflow**�
 
 ```
 changes ──┬─→ build-x86 ──┐
-          └─→ build-arm ──┴─→ release（草稿）
+          └─→ build-arm ──┴─→ release（自动发布）
 ```
 
 1. **changes**：读 `manifest` 定版本号，用 `git describe` 找上一个 tag，生成"变更文件 + 提交历史"摘要。
@@ -622,12 +622,12 @@ changes ──┬─→ build-x86 ──┐
    - `sed` 改写 `manifest` 的 `version` 与 `platform`（x86 / arm）；
    - `fnpack build --directory .`，产物重命名为 `miproxy-<ver>-x86_64.fpk` / `-arm64.fpk`；
    - 上传 Artifact（保留 **7 天**）。
-3. **release**：下载两个 Artifact，用 `softprops/action-gh-release` 建 Release，`draft: true`，正文含变更摘要与下载表格。
+3. **release**：下载两个 Artifact，用 `softprops/action-gh-release` 建 Release，`draft: false`（**自动发布**，无需手动确认），正文含**本次更新说明**（取 `manifest` 当前版本的 changelog）、可折叠的代码提交/变更文件明细与下载表格。⚠️ 过去只用 git diff 生成变更详情，但发版时 tag 已打在 HEAD，`git describe` 拿到当前 tag 自己导致区间为空——现在以 manifest changelog 为主，不受 tag 位置影响。
 
 ### 5. 产物在哪、怎么用
 
 - **Artifacts**：Actions 运行详情页底部，`miproxy-x86_64` / `miproxy-arm64`，7 天后自动清理（要长期留存请发布 Release）。
-- **Release**：为**草稿**状态，需到 **Releases** 页面点 **Publish release** 才对普通用户可见。
+- **Release**：构建成功后**自动发布**，普通用户立即可见，无需手动点 Publish。
 - **安装**：把对应架构的 `.fpk` 上传到 fnOS 应用中心手动安装。x86_64 用于 Intel/AMD NAS，arm64 用于 ARM NAS。
 
 ### 6. 二进制自动同步（sync-binaries.yml）
@@ -663,6 +663,9 @@ changes ──┬─→ build-x86 ──┐
 ---
 
 ## 更新日志
+
+### v2.8.16
+- 🐛 修复：**更新页显示「已升级到 v2.8.15 / 100% / 服务已重启」，但当前版本仍是旧版**。两处根因：① 版本探测按固定顺序取第一个 manifest，而 `target` 目录里遗留的旧 manifest 会盖过应用根的新版——现改为取所有候选位置的**最大版本号**（同时修复 Windows 下 `posixpath.dirname` 不认反斜杠、导致应用根目录候选丢失的 bug）；② 过去只要 `appcenter-cli` 返回码 0 就标记成功，但某些版本会「返回 0 却什么都没装」——现增加版本前进校验，假成功会明确报错并保留安装包。**进一步确认这是 fnOS 平台限制**（官方开发文档 + 真机 install.log 双证实）：本地 FPK 只要 appname 已存在就报「应用已安装」，无法就地升级，必须「卸载→全新安装」。现已改为独立 nohup 脚本 `cmd/app_upgrade.sh` 自动执行卸载→重装——数据目录 `/vol*/@appdata/miproxy` 卸载后保留、install_callback 自动还原订阅/端口/密钥；脚本脱离进程树避免被卸载流程杀掉，全程把进度写 `appupdate.json`，新管理服务启动后核对版本收尾。升级期间代理会短暂中断（约 5-30 秒），属预期另外进度卡会显示完成时间戳，一眼区分本轮结果与历史残留；另外升级任务的详细日志（下载、CLI 命令与输出）现在会完整写入 `appupdate.json` 与 `appupdate/install.log`，不再丢失，出问题时可据此定位 CLI 为何假成功
 
 ### v2.8.15
 - 🐛 修复（重要）：**TUN 模式下「切换订阅 / 应用配置后不生效」，日志反复出现 `listen 0.0.0.0:53: bind: address already in use` 与 `[CacheFile] can't open cache file: timeout`**。根因是停内核过去只按 PID 文件里记的那个 pid 去杀；PID 文件一旦失同步（fnOS 看门狗自行拉起过内核、上次异常退出残留、或某次重启后未更新），真正的旧 mihomo 就成了「孤儿」——它仍占着 TUN 的 `:53`（DNS 劫持）与 `cache.db` 锁，新内核起来是「残废」，实际流量/DNS 仍走旧内核（旧订阅），但 `main` 只看到「新进程 2 秒后还活着」就记「重启成功」。本版把停内核改为**按 mihomo 二进制完整路径 `pgrep -f` 找全部本应用内核进程（并集）去杀**，绝不裸 `pkill mihomo`（同机可能有其它代理应用也跑 mihomo，误杀会伤到别的）；启动前若检测到残留则**拒绝启动**（宁可报「重启失败」也不带病运行），启动后校验内核实例应为唯一；`stop_process` 全量停止复用同一并集清理；PID 文件失同步时按路径自愈写回真实 pid
@@ -748,7 +751,7 @@ changes ──┬─→ build-x86 ──┐
 - 🐛 修复：管理页在非「概览」页输入面板密钥后，顶部状态一直停在「正在读取状态…」
 - ⚡ Windows 本地调试：内核二进制是 ELF 时不再交给 bash 解析（原本会把 62MB 二进制当脚本读，把 `/api/status` 拖到 15 秒超时）
 - 🛠️ **新增 `scripts/dev-local.sh` 本地开发辅助脚本**：`init` 一键造开发目录并跑安装回调、`admin` 前台起管理服务、`status` 状态面板、`sync-ui` 同步前端、`restart` / `stop` / `clean`；**不用打包即可直接运行调试**
-- 📝 **文档**：新增「本地开发」与「构建与发布（GitHub Actions）」两章——模拟 fnOS 环境跑回调、管理服务本地启动、自检命令、本地打包 `.fpk`、tag/手动触发发版、双架构产物与草稿 Release、二进制每日同步，以及新增脚本必须进 chmod/CRLF 清单等踩坑点
+- 📝 **文档**：新增「本地开发」与「构建与发布（GitHub Actions）」两章——模拟 fnOS 环境跑回调、管理服务本地启动、自检命令、本地打包 `.fpk`、tag/手动触发发版、双架构产物与自动发布 Release、二进制每日同步，以及新增脚本必须进 chmod/CRLF 清单等踩坑点
 - ✨ **新增内核管理（管理界面「内核」页）**：检查 mihomo 官方新版本、一键升级、按版本切换、恢复安装包内置内核、备份回滚（保留最近 3 个）、下载镜像前缀；切换流程为「下载 → 校验 → 备份 → 替换 → 重启」，失败自动回滚
 - ✨ 管理页顶部菜单新增「内核」分页，概览页增加内核版本胶囊
 - ✨ **新增在线管理界面（端口 9091）**：订阅（远程/本地/刷新间隔）、代理与面板端口、代理认证、面板密钥、TUN 开关、日志查看与「立即刷新订阅」，均可在页面上修改并即时应用

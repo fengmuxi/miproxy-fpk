@@ -432,7 +432,7 @@ sync_cmd_scripts() {
     local dest="${TRIM_PKGVAR}/cmd"
     mkdir -p "${dest}" 2>/dev/null
     local name
-    for name in main admin_server.py config_callback refresh_sub sub_download.sh miproxy_config_lib.sh sub_convert.py gateway.py sync_ui.sh; do
+    for name in main admin_server.py config_callback refresh_sub sub_download.sh miproxy_config_lib.sh sub_convert.py gateway.py sync_ui.sh app_upgrade.sh; do
         [ -f "${src_dir}/${name}" ] || continue
         # 每次都比对内容：只在「不存在时复制」会让升级后数据目录里的旧副本一直生效
         if ! cmp -s "${src_dir}/${name}" "${dest}/${name}" 2>/dev/null; then

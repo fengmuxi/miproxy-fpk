@@ -1867,6 +1867,16 @@ def dismiss_appupdate_state():
 
 def _save_appupdate_state(**kw):
     state = appupdate_state() or {}
+    # 自动带上内存里的最新日志：_task_log_update() 只更新内存态，过去不曾写盘，
+    # 导致 appupdate.json 里永远只有初始化那一行「开始应用自更新」——
+    # 下载完成、CLI 命令、返回码这些排障最关键的信息全部丢失（用户报告
+    # 「显示升级成功但版本没变」时，磁盘日志查不到任何线索）。
+    # 只在调用方没显式传 log 时补全，避免覆盖调用方自己的内容。
+    if "log" not in kw:
+        with APP_UPDATE_TASK_LOCK:
+            mem_log = list(APP_UPDATE_TASK.get("log") or [])
+        if mem_log:
+            kw["log"] = mem_log
     state.update(kw)
     try:
         tmp = APPUPDATE_STATE_FILE + ".tmp"
@@ -1883,18 +1893,29 @@ def _app_machine_arch():
     return machine, asset_arch
 
 
-def _app_current_version():
-    """当前安装版本：manifest 的 version。
+def _version_key(text):
+    """把版本号转成可比较的元组（v2.8.15 → (2, 8, 15)）；非法返回 (0, 0, 0)。"""
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", str(text or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
 
-    探测顺序：target 目录 → 数据目录 → target 的上级（应用根 /var/apps/miproxy）
-    → 常见安装布局。manifest 在应用根目录，TRIM_APPDEST 是 target，所以要把
-    上级目录也算进来，否则读不到版本号、升级成功判定会误报。
+
+def _app_current_version():
+    """当前安装版本：所有候选位置 manifest 里的**最大**版本号。
+
+    ⚠️ 不要「找到第一个就读」。过去按固定顺序取第一个（APP_DEST 优先），
+    但 fnOS 上 TRIM_APPDEST 的语义在不同版本/上下文不一致——它可能是应用根、
+    也可能是 target 子目录；升级后真正更新的是应用根的 manifest，而 target 里
+    遗留的旧 manifest（v2.8.14）会一直被优先读到 → 页面显示旧版本、更糟的是
+    `_adopt_appupdate_on_boot()` 据此误判升级成败。取最大值则无论哪个路径有旧副本
+    都不影响判定，也不依赖对 TRIM_APPDEST 语义的猜测。
     """
-    import posixpath
     candidates = [APP_DEST, VAR_DIR]
     if APP_DEST:
-        candidates.append(posixpath.dirname(APP_DEST.rstrip("/")))
+        # os.path.dirname 而非 posixpath：后者在 Windows 本地调试时不认反斜杠，
+        # 会把「应用根目录」这个候选算丢（只在 NAS Linux 上才碰巧正确）。
+        candidates.append(os.path.dirname(APP_DEST.rstrip("/\\")))
     candidates += ["/var/apps/miproxy", "/var/packages/miproxy"]
+    best, best_key = "", (0, 0, 0)
     for base in candidates:
         if not base:
             continue
@@ -1902,10 +1923,14 @@ def _app_current_version():
             with open(os.path.join(base, "manifest"), encoding="utf-8") as fh:
                 for line in fh:
                     if line.startswith("version"):
-                        return line.split("=", 1)[1].strip()
+                        val = line.split("=", 1)[1].strip()
+                        key = _version_key(val)
+                        if key > best_key:
+                            best, best_key = val, key
+                        break
         except OSError:
             continue
-    return ""
+    return best
 
 
 def find_appcenter_cli():
@@ -2268,82 +2293,36 @@ def _app_update_worker(task_id, tag, target, cli):
         _verify_fpk(fpk_path)
         _task_log_update("下载完成（%.1f MB），校验通过" % (size / 1048576.0))
         _wizard_env_file(env_file)
-        _save_appupdate_state(phase="升级", percent=80, message="调用 appcenter-cli 安装（服务将重启）")
-
-        # 参数自适应：fnOS 各版本的 appcenter-cli 子命令与 flags 都不一样，
-        # 先探测能力，再按「最完整 → 最简」顺序试，命中即停。
-        caps = _cli_capabilities(cli)
-        subcmd = caps.get("subcmd") or "install-fpk"
-        _task_log_update("调用 appcenter-cli %s" % subcmd)
-
-        flags_full = []
-        if caps["env"]:
-            flags_full += ["--env", env_file]
-        if caps["license"]:
-            flags_full.append("--accept-license")
-        if caps["yes"]:
-            flags_full.append("--yes")
-        base = [cli, subcmd, fpk_path]
-        arg_sets = []
-        for candidate in ([base + flags_full, base] if flags_full else [base]):
-            if candidate not in arg_sets:
-                arg_sets.append(candidate)
-
-        last_rc, last_tail = 1, ""
-        for attempt, args in enumerate(arg_sets):
-            _task_log_update("第 %d 次尝试: %s" % (attempt + 1, " ".join(args)))
-            with open(install_log, "ab") as outlog:
-                proc = subprocess.Popen(
-                    args, stdout=outlog, stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL, start_new_session=True,
-                    env=dict(os.environ, MIPROXY_APPUPDATE_TASK=task_id),
-                )
-            try:
-                rc = proc.wait(timeout=600)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                raise KernelError("appcenter-cli 安装超时（>600s），请手动检查应用中心")
-            tail = ""
-            try:
-                with open(install_log, "rb") as fh:
-                    tail = fh.read()[-1500:].decode("utf-8", "replace")
-            except OSError:
-                pass
-            last_rc, last_tail = rc, tail
-            if rc == 0:
-                break
-            # 仅当失败信息指向「未知参数/子命令」时才换一组参数再试；
-            # 其它失败（网络、权限等）直接判败，避免无意义重试。
-            tl = tail.lower()
-            looks_like_usage = any(k in tl for k in (
-                "unknown", "unrecognized", "invalid option", "unexpected",
-                "invalid choice", "no such", "unrecognized option",
-                "argument", "usage:"))
-            if looks_like_usage and attempt + 1 < len(arg_sets):
-                continue
-            break
-
-        if last_rc == 0:
-            # 极少走到（通常升级过程中本服务已被 fnOS 停掉，由新进程的
-            # _adopt_appupdate_on_boot 补记成功）；走到这里直接确认完成。
-            _save_appupdate_state(state="done", phase="完成", percent=100,
-                                 message="已升级到 v%s（服务已重启）" % tag, finished_at=int(time.time()),
-                                 result={"task_id": task_id, "tag": tag, "returncode": 0})
-            with APP_UPDATE_TASK_LOCK:
-                APP_UPDATE_TASK.update(state="done", phase="完成", percent=100,
-                                       message="已升级到 v%s" % tag, finished_at=int(time.time()),
-                                       result=dict(APP_UPDATE_TASK.get("result") or {}, tag=tag, returncode=0))
-            _task_log_update("升级成功")
-            try:
-                os.remove(fpk_path)
-            except OSError:
-                pass
-        else:
-            _task_log_update("安装失败（rc=%s），安装包保留在 %s" % (last_rc, fpk_path))
-            raise KernelError(
-                "appcenter-cli 安装失败（返回码 %d）。旧版本已保留；"
-                "新安装包已存到 %s，可到 fnOS 应用中心 → 手动安装 用它完成升级。输出尾部：%s"
-                % (last_rc, fpk_path, (last_tail.strip()[-500:]) or "（无输出）"))
+        # ⚠️ fnOS 平台限制：本地 FPK 无法覆盖安装已存在的应用（install/task 只要
+        # appname 存在就返回 10236「已安装」，与版本号无关；用户实测 install.log
+        # 明确写着 "Application [miproxy] is installed."，CLI 返回 0 却什么都没装）。
+        # 唯一可行路径：卸载 → 全新安装。数据目录 /vol*/@appdata/miproxy 卸载后保留，
+        # install_callback 会沿用既有订阅/端口/密钥（v2.8.6 已验证）。
+        #
+        # 必须用独立 nohup 脚本执行：uninstall_init 会跑 main stop 停掉管理服务，
+        # 直接在当前线程调 CLI 会把自己杀掉，后续安装无人执行。
+        script = os.path.join(CMD_DIR, "app_upgrade.sh")
+        if not os.path.isfile(script):
+            raise KernelError("缺少 app_upgrade.sh 升级脚本，无法执行卸载重装")
+        _task_log_update("启动独立升级脚本（卸载 → 重装）")
+        _save_appupdate_state(phase="升级", percent=80,
+                              message="正在卸载旧版并安装新版（数据目录保留，服务会短暂中断）")
+        try:
+            proc = subprocess.Popen(
+                ["bash", script, task_id, tag, fpk_path, cli],
+                stdin=subprocess.DEVNULL,
+                stdout=open(install_log, "ab"),
+                stderr=subprocess.STDOUT,
+                start_new_session=True,           # 脱离进程树：uninstall_init 停管理服务时不影响它
+                env=dict(os.environ, MIPROXY_APPUPDATE_TASK=task_id),
+            )
+        except OSError as exc:
+            raise KernelError("启动升级脚本失败：%s" % exc)
+        # 不 wait：脚本可能耗时数分钟，且管理服务随时会被卸载流程停掉。
+        # 进度由脚本写 appupdate.json，前端轮询可见；新进程启动后
+        # _adopt_appupdate_on_boot 会核对 manifest 版本写最终状态。
+        _task_log_update("独立升级脚本已启动（PID %d），管理服务可能随时重启" % proc.pid)
+        return
     except KernelError as exc:
         msg = str(exc)
         _save_appupdate_state(state="error", phase="失败", error=msg,

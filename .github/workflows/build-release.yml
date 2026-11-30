@@ -58,23 +58,59 @@ jobs:
         id: changes
         run: |
           git fetch --tags --force
-          LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
-          echo "上一个版本: ${LAST_TAG:-无}"
-          
-          if [ -n "$LAST_TAG" ]; then
-            echo "=== 变更文件 ===" > /tmp/changes.txt
-            git diff ${LAST_TAG}..HEAD --name-only | head -20 >> /tmp/changes.txt
-            echo "" >> /tmp/changes.txt
-            echo "=== 提交历史 ===" >> /tmp/changes.txt
-            git log ${LAST_TAG}..HEAD --oneline --format="• %s | %an | %cr" >> /tmp/changes.txt
-          else
-            echo "=== 首次发布 ===" > /tmp/changes.txt
-            git log -10 --oneline --format="• %s | %an | %cr" >> /tmp/changes.txt
-          fi
-          
-          CHANGES=$(cat /tmp/changes.txt)
+          VERSION="${{ steps.version.outputs.version }}"
+
+          # ① 本次更新说明：优先取 manifest 里人工维护的 changelog（面向用户，
+          #    每个版本写清楚修了什么）。格式：`changelog = vX.Y.Z: ... | v...: ...`
+          #    ⚠️ 过去只用 git diff 生成变更详情，而发版时 tag 已经打在 HEAD 上，
+          #    `git describe` 返回的就是当前 tag 自己 —— 区间 ${LAST_TAG}..HEAD 为空，
+          #    Release 正文里「变更详情」永远空白。manifest changelog 不受 tag 影响。
+          python3 - "${VERSION}" <<'PY' > /tmp/release_notes.txt
+          import sys
+          version = sys.argv[1].lstrip("v")
+          value = ""
+          with open("manifest", encoding="utf-8") as fh:
+              for line in fh:
+                  if line.startswith("changelog"):
+                      value = line.split("=", 1)[1].strip()
+                      break
+          hit = next((part.strip() for part in value.split(" | ")
+                      if part.strip().lower().startswith("v" + version.lower() + ":")), "")
+          if hit:
+              # 去掉 `vX.Y.Z:` 前缀，输出成面向用户的要点
+              print(hit.split(":", 1)[1].strip())
+          else:
+              print("（本次版本未提供手动变更说明，详见下方代码提交记录）")
+          PY
+
+          # ② 代码提交：找「上一个版本 tag」。不能用 `git describe HEAD`——
+          #    发版时 HEAD 上就有当前 tag，会拿到自己导致区间为空。
+          PREV_TAG=$(git tag --sort=-version:refname | grep -v "^v${VERSION}$" | head -1)
+          echo "上一个版本: ${PREV_TAG:-无}"
+          {
+            echo "=== 代码提交 ==="
+            if [ -n "$PREV_TAG" ]; then
+              git log ${PREV_TAG}..HEAD --oneline --format="• %s | %an | %cr"
+            else
+              echo "=== 首次发布 ==="
+              git log -10 --oneline --format="• %s | %an | %cr"
+            fi
+            echo ""
+            echo "=== 变更文件 ==="
+            if [ -n "$PREV_TAG" ]; then
+              git diff ${PREV_TAG}..HEAD --name-only | head -20
+            else
+              git ls-files | head -20
+            fi
+          } > /tmp/changes.txt
+
+          # 输出两个独立变量：changes = manifest 版本说明（Release 正文主内容）
+          #                  commits = git 提交摘要（补充）
           echo "changes<<EOF" >> $GITHUB_OUTPUT
-          echo "${CHANGES}" >> $GITHUB_OUTPUT
+          cat /tmp/release_notes.txt >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          echo "commits<<EOF" >> $GITHUB_OUTPUT
+          cat /tmp/changes.txt >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
 
   # ==================== 构建 x86_64 FPK ====================
@@ -93,7 +129,7 @@ jobs:
 
       - name: 修复脚本权限
         run: |
-          for f in cmd/main cmd/refresh_sub cmd/admin_server.py cmd/install_init cmd/install_callback cmd/uninstall_init cmd/uninstall_callback cmd/upgrade_init cmd/upgrade_callback cmd/config_init cmd/config_callback cmd/sub_download.sh cmd/sub_convert.py cmd/miproxy_config_lib.sh cmd/gateway.py; do
+          for f in cmd/main cmd/refresh_sub cmd/admin_server.py cmd/install_init cmd/install_callback cmd/uninstall_init cmd/uninstall_callback cmd/upgrade_init cmd/upgrade_callback cmd/config_init cmd/config_callback cmd/sub_download.sh cmd/sub_convert.py cmd/miproxy_config_lib.sh cmd/gateway.py cmd/app_upgrade.sh; do
             [ -f "$f" ] && sed -i 's/\r$//' "$f" && chmod +x "$f"
           done
           echo "✅ 脚本权限已修复"
@@ -168,7 +204,7 @@ jobs:
 
       - name: 修复脚本权限
         run: |
-          for f in cmd/main cmd/refresh_sub cmd/admin_server.py cmd/install_init cmd/install_callback cmd/uninstall_init cmd/uninstall_callback cmd/upgrade_init cmd/upgrade_callback cmd/config_init cmd/config_callback cmd/sub_download.sh cmd/sub_convert.py cmd/miproxy_config_lib.sh cmd/gateway.py; do
+          for f in cmd/main cmd/refresh_sub cmd/admin_server.py cmd/install_init cmd/install_callback cmd/uninstall_init cmd/uninstall_callback cmd/upgrade_init cmd/upgrade_callback cmd/config_init cmd/config_callback cmd/sub_download.sh cmd/sub_convert.py cmd/miproxy_config_lib.sh cmd/gateway.py cmd/app_upgrade.sh; do
             [ -f "$f" ] && sed -i 's/\r$//' "$f" && chmod +x "$f"
           done
           echo "✅ 脚本权限已修复"
@@ -227,7 +263,7 @@ jobs:
           path: "*.fpk"
           retention-days: 7
 
-  # ==================== 创建草稿 Release ====================
+  # ==================== 创建并自动发布 Release ====================
   release:
     needs: [changes, build-x86, build-arm]
     runs-on: ubuntu-latest
@@ -249,13 +285,16 @@ jobs:
           name: miproxy-arm64
           path: .
 
-      - name: 创建草稿 Release
+      - name: 创建并发布 Release
         id: create_release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.changes.outputs.tag }}
           name: "MiProxy ${{ needs.changes.outputs.version }}"
-          draft: true
+          # 自动发布：tag push 与 workflow_dispatch 都是正式发版场景，
+          # 过去固定 draft:true 导致每次发版都要手动 PATCH draft:false，
+          # 这一步纯属重复劳动、还容易忘。构建与资产校验都成功后直接发布。
+          draft: false
           prerelease: false
           body: |
             ## MiProxy ${{ needs.changes.outputs.version }}
@@ -264,11 +303,20 @@ jobs:
 
             ---
 
-            ### 📋 变更详情
+            ### 📋 本次更新
+
+            ${{ needs.changes.outputs.changes }}
+
+            ---
+
+            <details>
+            <summary>代码提交与变更文件（点击展开）</summary>
 
             ```
-            ${{ needs.changes.outputs.changes }}
+            ${{ needs.changes.outputs.commits }}
             ```
+
+            </details>
 
             ---
 
@@ -283,10 +331,10 @@ jobs:
 
             ### 🔄 操作
 
-            请审核变更内容，确认无误后点击 **Publish release** 发布。
+            Release 已由 CI 自动发布，可直接下载上方对应架构的 .fpk 安装。
 
             ---
-            *由 GitHub Actions 自动创建*
+            *由 GitHub Actions 自动创建并发布*
           files: |
             *.fpk
         env:
@@ -303,6 +351,6 @@ jobs:
           echo "| x86_64 | miproxy-${{ needs.changes.outputs.version }}-x86_64.fpk |" >> $GITHUB_STEP_SUMMARY
           echo "| ARM64 | miproxy-${{ needs.changes.outputs.version }}-arm64.fpk |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**草稿 Release**: ${{ steps.create_release.outputs.url }}" >> $GITHUB_STEP_SUMMARY
+          echo "**正式 Release**: ${{ steps.create_release.outputs.url }}" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "请审核后手动点击 **Publish release** 发布。" >> $GITHUB_STEP_SUMMARY
+          echo "Release 已自动发布，无需手动确认。" >> $GITHUB_STEP_SUMMARY

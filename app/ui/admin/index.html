@@ -1507,6 +1507,11 @@
     $("aTaskPct").textContent = Math.round(pct) + "%";
     $("aTaskState").textContent = fmtAppTaskState(t.state);
     var detail = t.error || t.message || "";
+    // 附时间戳：让「已完成」能一眼看出是本轮还是历史残留（v2.8.13 后任务态持久化）
+    var stamp = t.finished_at || t.started_at;
+    if (stamp && t.state !== "running") {
+      detail += " · " + new Date(stamp * 1000).toLocaleString();
+    }
     $("aTaskText").textContent = detail || "—";
     $("aTaskLog").textContent = (t.log || []).join("\n");
     if (t.state !== "running") {

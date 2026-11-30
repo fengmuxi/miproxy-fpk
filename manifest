@@ -5,9 +5,9 @@
 # - os_max_version: 空值表示暂无明确兼容上限；填写具体版本表示最高兼容版本
 
 appname               = miproxy
-version               = 2.8.15
+version               = 2.8.16
 display_name          = MiProxy
-desc                  = MiProxy v2.8.15 - 飞牛 NAS 代理网关：一键 TUN 全局代理 + 在线管理界面（含节点测速/外网连通性测试） + 订阅自动刷新 + 内核在线升级 + 应用本体在线自更新 + 面板文件一键修复 + TUN 切换订阅孤儿内核根治 + 双控制面板 + DNS 防泄露，基于 mihomo 内核（仅支持 Clash 格式订阅）
+desc                  = MiProxy v2.8.16 - 飞牛 NAS 代理网关：一键 TUN 全局代理 + 在线管理界面（含节点测速/外网连通性测试） + 订阅自动刷新 + 内核在线升级 + 应用本体在线自更新 + 面板文件一键修复 + TUN 切换订阅孤儿内核根治 + 双控制面板 + DNS 防泄露，基于 mihomo 内核（仅支持 Clash 格式订阅）
 platform              = all
 source                = thirdparty
 os_min_version        = 1.1.0

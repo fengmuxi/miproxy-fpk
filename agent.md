@@ -266,3 +266,14 @@ miproxy-fpk/
 46. **TUN 下「切换订阅不生效」= 孤儿内核没被杀干净（v2.8.15）——停内核必须按二进制路径找全部实例**：日志指纹是 `listen 0.0.0.0:53: bind: address already in use`（TCP+UDP）+ `[CacheFile] can't open cache file: timeout`——旧 mihomo 还占着 TUN DNS 劫持端口与 cache.db 锁，新内核起来是「残废」，实际流量仍走旧内核（旧订阅），但 `main` 只看新进程 2s 存活就报「重启成功」。根因：`stop_kernel_only` 过去只杀 PID 文件里那个 pid；PID 文件会失同步（fnOS 看门狗自行拉起内核、上次异常退出残留、pid 文件被清），真正内核成了杀不到的孤儿。对策在 `cmd/main`：① 新增 `kernel_pids()` 按 `${MIHOMO_BIN}` **完整路径** `pgrep -f`（点号转义）找全部本应用内核——红线是**绝不裸 `pkill mihomo`**（同机可能有其它代理应用也跑 mihomo，见 §9.19 卸载红线）；② `stop_kernel_only` 按「PID 文件 ∪ 路径探测」并集 TERM → 等 10s → KILL 兜底 → 再确认零残留（残留只打警告不阻塞，交给 ③）；③ `start_kernel_only` 启动前 `kernel_pids` 非空就**拒绝启动**（`stop_process` 全量停止也复用 `stop_kernel_only`），宁可 config_callback 报「重启失败」也不带病运行；④ 启动后二次校验内核实例数应为 1，>1 就打警告日志；⑤ `start_process` 在「已在运行」分支自愈：PID 文件失同步时按路径把真实 pid 写回。改内核启停逻辑时回归检查这条链：停并集 → 残留拒绝启动 → 唯一性校验 → pid 文件自愈。
 
 47. **外网连通性测试（v2.8.15）**：节点页的「连通性测试」卡片是**单节点 × 多站点**矩阵——选一个节点，对每个预设站点独立调用 `/api/nodes/delay`（复用现有测速接口，后端零改动）。四个设计要点：① 逐站点**串行**测试（同一节点并发多个 delay 请求会互相拖慢、结果失真）；② 不同站点延迟**不能混排比较**（各站点 CDN/线路不同），结果按站点逐行展示；③ 探测 URL 用小响应端点（robots.txt / generate_204 / favicon.ico / cdn-cgi/trace）；④ 自定义 URL 仍要过后端 200 字符 + http(s) 前缀校验。预设站点常量在前端 `CONN_SITES`，加站点只需加一项 + 一个 checkbox。
+
+48. **升级"假成功"与旧 manifest 误报（v2.8.16）**：用户看到「已升级 / 100%」但版本没变，两个独立 bug：① `_app_current_version()` 过去按固定顺序取**第一个** manifest，fnOS 上 `TRIM_APPDEST` 可能是 target 子目录、里面遗留旧 manifest（v2.8.14）会盖过应用根的新版（v2.8.15）——改为取所有候选位置的**最大版本号**；另外原代码用 `posixpath.dirname` 处理 Windows 路径不认反斜杠，应用根候选会丢失，改用 `os.path.dirname`。② `appcenter-cli` 返回码 0 不等于真升级（某些版本静默跳过），worker 的 `rc==0` 分支必须核对 `_app_current_version()` 确实前进，否则报错并保留安装包。进度卡加完成时间戳区分本轮/历史残留。
+
+49. **fnOS 本地 FPK 无法就地升级（v2.8.16，真机实锤）**：`appcenter-cli install-fpk` 对已存在 appname 只输出
+    `Application [miproxy] is installed.` 就返回 0，什么都没装（真机 install.log 原文）；飞牛官方开发文档也确认
+    `POST /app-center/v1/install/task` 只要 appname 存在就返回 10236，与版本号/运行状态无关，本地包不可用，
+    `app update` 只走云端下载。⇒ 自动升级必须走「卸载→全新安装」：`cmd/app_upgrade.sh`（nohup + start_new_session
+    脱离进程树，否则 uninstall_init 的 `main stop` 会杀掉执行者）；数据靠 `@appdata` 目录卸载后保留 +
+    install_callback 沿用旧配置（v2.8.6 已验证）；CLI 写法 `app uninstall miproxy --yes` +
+    `app install-fpk --remote-path <fpk> --volume-id <id> --yes`（新 CLI 带 app 子命令，老 CLI 退回顶层写法）；
+    脚本写 running/98% 状态，新进程 `_adopt_appupdate_on_boot()` 核对 manifest 版本后收尾 done；120s 兜底防卡死。
