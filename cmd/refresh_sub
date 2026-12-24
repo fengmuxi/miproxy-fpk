@@ -11,6 +11,12 @@ MIHOMO_CONFIG="${TRIM_PKGVAR}/config.yaml"
 MIHOMO_DIR="${TRIM_PKGVAR}"
 LOCK_FILE="${TRIM_PKGVAR}/refresh_sub.lock"
 REFRESH_PID_FILE="${TRIM_PKGVAR}/refresh_sub.pid"
+# 「内核正在重启」标记（与 cmd/main 的 RESTART_FLAG 同一文件）。
+# fnOS 靠 `main status` 的退出码判应用生死，定时刷新重启内核的那几秒空窗若不打标记，
+# 巡检采样撞上就记 APP_CRASH、状态停在「已停止」且不自动恢复（45 天内 4 次误报全来自本路径）。
+# 本脚本是常驻守护进程，标记里写 $$（自身 PID）即满足 main 的 restart_in_progress
+# 「持标进程存活且未超 5 分钟」的判定，空窗期 status 仍返回 0。
+RESTART_FLAG="${TRIM_PKGVAR}/restarting"
 # 跨进程应用锁目录（与 config_callback 用的是同一个，见该脚本 apply_lock_acquire）
 APPLY_LOCK_DIR="${TRIM_PKGVAR}/apply.lock"
 
@@ -51,7 +57,11 @@ restart_mihomo() {
     fi
 
     log_msg "重启 mihomo..."
-    
+
+    # 打重启标记：整个「杀旧内核 → 空窗 → 起新内核」期间让 main status 仍报「运行中」，
+    # 避免 fnOS 巡检撞上空窗记 APP_CRASH（见顶部 RESTART_FLAG 说明）。
+    echo "$$" > "${RESTART_FLAG}" 2>/dev/null
+
     # 停止
     if [ -f "${PID_FILE}" ]; then
         local pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
@@ -69,6 +79,9 @@ restart_mihomo() {
     echo "${new_pid}" > "${PID_FILE}"
     sleep 2
     
+    # 无论成败都要清标记；失败路径下 main 的 restart_in_progress 也会因持标进程存活
+    # 但已无重启动作而继续放行最多 5 分钟，随后自动失效，不会永久卡住状态。
+    rm -f "${RESTART_FLAG}" 2>/dev/null
     if kill -0 "${new_pid}" 2>/dev/null; then
         log_msg "mihomo 重启成功 (PID: ${new_pid})"
         return 0
@@ -307,7 +320,7 @@ main_loop() {
 }
 
 # 信号处理
-trap 'log_msg "收到退出信号"; rm -f "${LOCK_FILE}" "${REFRESH_PID_FILE}"; exit 0' TERM INT
+trap 'log_msg "收到退出信号"; rm -f "${LOCK_FILE}" "${REFRESH_PID_FILE}" "${RESTART_FLAG}"; exit 0' TERM INT
 
 # 单次执行模式（供管理界面「立即刷新」调用），不走守护进程循环
 # 语义是「刷新并应用」：先更新订阅缓存，再走 config_callback 重新生成 config.yaml 并重启内核

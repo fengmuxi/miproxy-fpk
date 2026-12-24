@@ -30,6 +30,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       changes: ${{ steps.changes.outputs.changes }}
+      commits: ${{ steps.changes.outputs.commits }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -56,62 +57,84 @@ jobs:
 
       - name: 获取变更信息
         id: changes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          git fetch --tags --force
-          VERSION="${{ steps.version.outputs.version }}"
+          # 单一 Python 脚本完成：读 manifest changelog + 汇总 git 变更，
+          # 直接多行写入 $GITHUB_OUTPUT。不依赖 /tmp 中转与 shell heredoc 拼接，
+          # 避免本地/CI 环境下重定向与路径的不确定性。
+          python3 - <<'PY'
+          import os
+          import subprocess
 
-          # ① 本次更新说明：优先取 manifest 里人工维护的 changelog（面向用户，
-          #    每个版本写清楚修了什么）。格式：`changelog = vX.Y.Z: ... | v...: ...`
-          #    ⚠️ 过去只用 git diff 生成变更详情，而发版时 tag 已经打在 HEAD 上，
-          #    `git describe` 返回的就是当前 tag 自己 —— 区间 ${LAST_TAG}..HEAD 为空，
-          #    Release 正文里「变更详情」永远空白。manifest changelog 不受 tag 影响。
-          python3 - "${VERSION}" <<'PY' > /tmp/release_notes.txt
-          import sys
-          version = sys.argv[1].lstrip("v")
+          version = os.environ.get("VERSION", "").lstrip("v")
+          out_path = os.environ.get("GITHUB_OUTPUT", "")
+          if not out_path:
+              raise SystemExit("GITHUB_OUTPUT 未设置")
+
+          # ① 面向用户的版本说明：manifest changelog 按 `vX.Y.Z: ...` 分段，
+          #    不受 tag 打在 HEAD 上影响（git diff 区间会为空）。
           value = ""
           with open("manifest", encoding="utf-8") as fh:
               for line in fh:
                   if line.startswith("changelog"):
                       value = line.split("=", 1)[1].strip()
                       break
-          hit = next((part.strip() for part in value.split(" | ")
-                      if part.strip().lower().startswith("v" + version.lower() + ":")), "")
-          if hit:
-              # 去掉 `vX.Y.Z:` 前缀，输出成面向用户的要点
-              print(hit.split(":", 1)[1].strip())
+          hit = ""
+          for part in value.split(" | "):
+              part = part.strip()
+              if part.lower().startswith("v" + version.lower() + ":"):
+                  hit = part.split(":", 1)[1].strip()
+                  break
+          notes = hit or (
+              "（manifest 的 changelog 未包含 v%s 说明，请检查 manifest 的 changelog 字段）"
+              % version
+          )
+
+          # ② 代码提交与变更文件：不能用 `git describe HEAD`——发版时 HEAD 上
+          #    就有当前 tag，会拿到自己导致区间为空。改为按版本号排除当前 tag。
+          try:
+              subprocess.run(["git", "fetch", "--tags", "--force"],
+                             capture_output=True, timeout=180, check=False)
+          except Exception:
+              pass
+          tags = subprocess.run(["git", "tag", "--sort=-version:refname"],
+                                capture_output=True, text=True).stdout.split()
+          prev_tag = next((t for t in tags if t != "v" + version), "")
+
+          def git_text(args):
+              return subprocess.run(args, capture_output=True, text=True).stdout.rstrip("\n")
+
+          lines = ["=== 代码提交 ==="]
+          if prev_tag:
+              rng = prev_tag + "..HEAD"
+              lines.append("上一个版本: " + prev_tag)
+              lines += git_text(["git", "log", rng, "--oneline",
+                                 "--format=• %s | %an | %cr"]).splitlines()
           else:
-              print("（本次版本未提供手动变更说明，详见下方代码提交记录）")
+              lines.append("=== 首次发布 ===")
+              lines += git_text(["git", "log", "-10", "--oneline",
+                                 "--format=• %s | %an | %cr"]).splitlines()
+          lines.append("")
+          lines.append("=== 变更文件 ===")
+          if prev_tag:
+              names = git_text(["git", "diff", "--name-only", rng]).splitlines()
+          else:
+              names = git_text(["git", "ls-files"]).splitlines()
+          lines += names[:20]
+          commits = "\n".join(lines)
+
+          def emit(name, text):
+              # 独立分隔符，避免与正文内容冲突
+              delim = "MIPROXY_EOF_" + name.upper() + "_7c1e"
+              with open(out_path, "a", encoding="utf-8") as f:
+                  f.write("%s<<%s\n%s\n%s\n" % (name, delim, text, delim))
+
+          emit("changes", notes)
+          emit("commits", commits)
+          print("📝 版本说明:", notes[:60])
+          print("📦 上一个版本:", prev_tag or "无")
           PY
-
-          # ② 代码提交：找「上一个版本 tag」。不能用 `git describe HEAD`——
-          #    发版时 HEAD 上就有当前 tag，会拿到自己导致区间为空。
-          PREV_TAG=$(git tag --sort=-version:refname | grep -v "^v${VERSION}$" | head -1)
-          echo "上一个版本: ${PREV_TAG:-无}"
-          {
-            echo "=== 代码提交 ==="
-            if [ -n "$PREV_TAG" ]; then
-              git log ${PREV_TAG}..HEAD --oneline --format="• %s | %an | %cr"
-            else
-              echo "=== 首次发布 ==="
-              git log -10 --oneline --format="• %s | %an | %cr"
-            fi
-            echo ""
-            echo "=== 变更文件 ==="
-            if [ -n "$PREV_TAG" ]; then
-              git diff ${PREV_TAG}..HEAD --name-only | head -20
-            else
-              git ls-files | head -20
-            fi
-          } > /tmp/changes.txt
-
-          # 输出两个独立变量：changes = manifest 版本说明（Release 正文主内容）
-          #                  commits = git 提交摘要（补充）
-          echo "changes<<EOF" >> $GITHUB_OUTPUT
-          cat /tmp/release_notes.txt >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
-          echo "commits<<EOF" >> $GITHUB_OUTPUT
-          cat /tmp/changes.txt >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
 
   # ==================== 构建 x86_64 FPK ====================
   build-x86:

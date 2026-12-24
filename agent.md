@@ -277,3 +277,5 @@ miproxy-fpk/
     install_callback 沿用旧配置（v2.8.6 已验证）；CLI 写法 `app uninstall miproxy --yes` +
     `app install-fpk --remote-path <fpk> --volume-id <id> --yes`（新 CLI 带 app 子命令，老 CLI 退回顶层写法）；
     脚本写 running/98% 状态，新进程 `_adopt_appupdate_on_boot()` 核对 manifest 版本后收尾 done；120s 兜底防卡死。
+
+50. **定时刷新重启内核也要打 `RESTART_FLAG`（v2.8.16 后，fnOS "崩溃/已停止"误报根治）**：fnOS 事件库取证表明 45 天内 miproxy 零真实崩溃，4 次 APP_CRASH 误报 **4/4 全部来自 `refresh_sub` 每 6 小时的定时刷新**（其余两条重启路径 `config_callback → main restart-kernel` 与 `main start/restart` 因有 `RESTART_FLAG` 保护，0 次误报）。根因：`refresh_sub` 的 `restart_mihomo()` 自己 `kill → sleep 2 → kill -KILL → rm app.pid → 启动 → sleep 2`，绕开了 `main restart-kernel`，从不写 `${TRIM_PKGVAR}/restarting`，空窗期 `main status` 返回 3 → 巡检记 APP_CRASH 且状态停在「已停止」不自动恢复。对策：在 `restart_mihomo()` 的 `kill` 之前 `echo "$$" > "${RESTART_FLAG}"`、成功/失败返回前 `rm -f`，退出 trap 也兜底清；`$$` 是常驻守护进程 PID，天然满足 `main` 的 `restart_in_progress()`「持标进程存活且未超 5 分钟」判定。**红线：任何重启 mihomo 内核的路径（包括定时刷新、单次刷新、面板切换）都必须让 `main status` 在空窗期仍返回 0**——新增重启入口时先问它是否打了 `RESTART_FLAG`，别只想着「消灭进程空窗」（热重载会引入 TUN/DNS 进程内重载是否正确、以及 200 却没生效的静默风险，用监控判定问题去动内核加载语义不划算）。注意 fnOS 对已记下的 CRASH 不做自动复核，修好后历史卡住的「已停止」仍需点一次启动。
